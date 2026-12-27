@@ -28,13 +28,15 @@ jobs:
           python-version: '3.11'
 
       - name: Build global geo JSON files
-        run: python scripts/build_geo.py
+        run: |
+          rm -rf govs districts towns countries.json
+          python scripts/build_geo.py
 
       - name: Commit and push generated geo data
         run: |
           git config user.name "MAHD Geo Bot"
           git config user.email "geo-bot@baldate.com"
-          git add countries.json govs districts towns _headers README.md
+          git add -A countries.json govs districts towns _headers README.md
           if git diff --staged --quiet; then
             echo "No changes to commit."
             exit 0

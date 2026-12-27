@@ -433,10 +433,58 @@ def main():
                 best_code = c2
         return best_code
 
-    # 6. Bucket GeoNames towns into (cc, govCode, distCode)
+    # 6. Bucket & deduplicate towns into (cc, govCode, distCode) using spatial grid (< 1.5 km merge)
     towns_bucket = defaultdict(lambda: defaultdict(list))  # (cc, govCode) -> distCode -> [towns]
-    seen_per_gov = defaultdict(set)
+    spatial_grid = defaultdict(list)  # (cc, govCode, lat_bin, lng_bin) -> [(distCode, item)]
     gid_index = {}
+
+    def add_or_merge_town(cc: str, gov_code: str, dist_code: str, cand: dict):
+        lat, lng = cand["la"], cand["ln"]
+        lat_bin, lng_bin = int(math.floor(lat * 50)), int(math.floor(lng * 50))
+        cand_norms = {strip_al(norm_text(x)) for x in ([cand["n"], cand["e"]] + cand.get("a", [])) if x}
+        cand_norms.discard("")
+        cand_is_ar = bool(ARABIC_RE.search(cand["n"]))
+
+        match_item = None
+        for dlat in (-1, 0, 1):
+            for dlng in (-1, 0, 1):
+                for existing_dist, existing in spatial_grid.get((cc, gov_code, lat_bin + dlat, lng_bin + dlng), []):
+                    dist_km = haversine_km(lat, lng, existing["la"], existing["ln"])
+                    if dist_km > 2.5:
+                        continue
+                    ex_norms = {strip_al(norm_text(x)) for x in ([existing["n"], existing["e"]] + existing.get("a", [])) if x}
+                    ex_norms.discard("")
+                    ex_is_ar = bool(ARABIC_RE.search(existing["n"]))
+                    same_name = bool(cand_norms & ex_norms)
+                    ar_latin_pair = (cc in ARAB_COUNTRIES) and (cand_is_ar != ex_is_ar) and (dist_km < 1.5)
+                    very_close = dist_km < 0.45
+                    if same_name or ar_latin_pair or very_close:
+                        match_item = existing
+                        break
+                if match_item:
+                    break
+            if match_item:
+                break
+
+        if match_item:
+            # Prefer Arabic primary name in Arab countries; keep English name in 'e'
+            if cc in ARAB_COUNTRIES:
+                if cand_is_ar and not ARABIC_RE.search(match_item["n"]):
+                    match_item["n"] = cand["n"]
+                if cand["e"] and not ARABIC_RE.search(cand["e"]) and (not match_item["e"] or ARABIC_RE.search(match_item["e"])):
+                    match_item["e"] = cand["e"]
+            else:
+                if cand["e"] and not match_item["e"]:
+                    match_item["e"] = cand["e"]
+            if cand.get("q") and not match_item.get("q"):
+                match_item["q"] = cand["q"]
+            for al in [cand["n"], cand["e"]] + cand.get("a", []):
+                if al and al not in match_item["a"] and len(match_item["a"]) < 12:
+                    match_item["a"].append(al)
+            return
+
+        towns_bucket[(cc, gov_code)][dist_code].append(cand)
+        spatial_grid[(cc, gov_code, lat_bin, lng_bin)].append((dist_code, cand))
 
     for t in raw_towns:
         gid = t["g"]
@@ -457,13 +505,13 @@ def main():
         primary_name = ar_name if (cc in ARAB_COUNTRIES and ar_name) else (t["name"] or en_name)
 
         aliases = []
-        for cand in [primary_name, ar_name, en_name, t["name"]] + alt_all.get(gid, []):
-            c = cand.strip()
+        for cand_str in [primary_name, ar_name, en_name, t["name"]] + alt_all.get(gid, []):
+            c = cand_str.strip()
             if c and c not in aliases and len(aliases) < 12:
                 aliases.append(c)
         if len(aliases) < 6 and t["alt_csv"]:
-            for cand in t["alt_csv"].split(","):
-                c = cand.strip()
+            for cand_str in t["alt_csv"].split(","):
+                c = cand_str.strip()
                 if c and c not in aliases and len(aliases) < 12:
                     aliases.append(c)
 
@@ -475,13 +523,8 @@ def main():
             "ln": t["ln"],
             "a": aliases,
         }
-        key_ar = strip_al(norm_text(primary_name))
-        lat_k, lng_k = round(t["la"] * 10), round(t["ln"] * 10)
-        if key_ar:
-            seen_per_gov[(cc, a1)].add(f"{key_ar}|{lat_k}|{lng_k}")
-        seen_per_gov[(cc, a1)].add(f"gid:{gid}")
         gid_index[gid] = item
-        towns_bucket[(cc, a1)][a2].append(item)
+        add_or_merge_town(cc, a1, a2, item)
 
     # 7. Enrich Arab countries from Wikidata + Overpass (LB + Arab world)
     arab_targets = [test_cc] if (test_cc and test_cc in ARAB_COUNTRIES) else sorted(ARAB_COUNTRIES)
@@ -497,19 +540,17 @@ def main():
                     existing["n"] = row["ar"]
                 if row["ar"] and row["ar"] not in existing["a"]:
                     existing["a"].insert(0, row["ar"])
+                if row["en"] and (not existing["e"] or ARABIC_RE.search(existing["e"])):
+                    existing["e"] = row["en"]
                 if row["qid"]:
                     existing["q"] = row["qid"]
                 continue
 
             name = row["ar"] or row["en"]
             gov_code = find_nearest_gov(cc, row["lat"], row["lng"])
-            key = f"{strip_al(norm_text(name))}|{round(row['lat']*10)}|{round(row['lng']*10)}"
-            if key in seen_per_gov[(cc, gov_code)]:
-                continue
-            seen_per_gov[(cc, gov_code)].add(key)
             dist_code = find_nearest_dist(cc, gov_code, row["lat"], row["lng"])
             aliases = [x for x in [name, row["ar"], row["en"]] if x]
-            towns_bucket[(cc, gov_code)][dist_code].append({
+            add_or_merge_town(cc, gov_code, dist_code, {
                 "g": row["geoId"] or (abs(hash(f"{cc}:{row['qid']}")) % 2_000_000_000 + 100_000_000),
                 "q": row["qid"],
                 "n": name,
@@ -525,13 +566,9 @@ def main():
             for row in osm_rows:
                 name = row["ar"] or row["local"] or row["en"]
                 gov_code = find_nearest_gov(cc, row["lat"], row["lng"])
-                key = f"{strip_al(norm_text(name))}|{round(row['lat']*10)}|{round(row['lng']*10)}"
-                if key in seen_per_gov[(cc, gov_code)]:
-                    continue
-                seen_per_gov[(cc, gov_code)].add(key)
                 dist_code = find_nearest_dist(cc, gov_code, row["lat"], row["lng"])
                 aliases = [x for x in [name, row["ar"], row["en"], row["local"]] if x]
-                towns_bucket[(cc, gov_code)][dist_code].append({
+                add_or_merge_town(cc, gov_code, dist_code, {
                     "g": abs(hash(f"osm:{cc}:{name}:{row['lat']}:{row['lng']}")) % 2_000_000_000 + 500_000_000,
                     "n": name,
                     "e": row["en"] or name,
@@ -540,8 +577,22 @@ def main():
                     "a": list(dict.fromkeys(aliases)),
                 })
 
-    # 8. Write static JSON files
-    countries_list = sorted(countries.values(), key=lambda x: x["name"])
+    # 8. Write static JSON files (excluding dissolved/empty countries)
+    DISSOLVED_CODES = {"CS", "AN", "YU"}
+    active_countries = {}
+    for cc, cobj in countries.items():
+        if cc in DISSOLVED_CODES:
+            continue
+        has_towns = any(
+            len(d_map) > 0
+            for (t_cc, _), d_map in towns_bucket.items()
+            if t_cc == cc
+        )
+        if not has_towns:
+            continue
+        active_countries[cc] = cobj
+
+    countries_list = sorted(active_countries.values(), key=lambda x: x["name"])
     with open(ROOT / "countries.json", "w", encoding="utf-8") as f:
         json.dump(countries_list, f, ensure_ascii=False, separators=(",", ":"))
 
@@ -550,7 +601,7 @@ def main():
     (ROOT / "towns").mkdir(exist_ok=True)
 
     total_files = 1
-    for cc in sorted(countries.keys()):
+    for cc in sorted(active_countries.keys()):
         gov_list = []
         for c1, g in govs_by_cc.get(cc, {}).items():
             gov_list.append({
@@ -560,6 +611,16 @@ def main():
                 "code": c1,
                 "name": g["name"],
                 "nameEn": g["nameEn"],
+            })
+        if not gov_list and towns_bucket.get((cc, "_direct")):
+            gov_list.append({
+                "id": str(active_countries[cc]["geonameId"] or cc),
+                "geonameId": active_countries[cc]["geonameId"],
+                "countryCode": cc,
+                "code": "_direct",
+                "name": active_countries[cc]["name"],
+                "nameEn": active_countries[cc]["nameEn"],
+                "isDirectFallback": True,
             })
         gov_list.sort(key=lambda x: x["name"])
         with open(ROOT / "govs" / f"{cc}.json", "w", encoding="utf-8") as f:
