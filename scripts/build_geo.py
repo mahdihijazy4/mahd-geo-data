@@ -11,6 +11,7 @@ Sources:
   2. Wikidata SPARQL & OpenStreetMap Overpass enrichment for Arab countries (starting with LB).
 """
 
+import difflib
 import io
 import json
 import math
@@ -40,7 +41,7 @@ KEEP_ALT_LANGS = {
 }
 
 ALLOWED_TOWN_FCODES = {
-    "PPL", "PPLA", "PPLA2", "PPLA3", "PPLA4", "PPLA5", "PPLC", "PPLF", "PPLL", "PPLR", "PPLS",
+    "PPL", "PPLA", "PPLA2", "PPLA3", "PPLA4", "PPLA5", "PPLC",
 }
 
 COUNTRY_AR_OVERRIDES = {
@@ -407,6 +408,62 @@ def main():
             if gid in alt_en:
                 dobj["nameEn"] = alt_en[gid]
 
+    # Deduplicate duplicate Admin2 districts within the same (cc, govCode)
+    DIST_STOP_RE = re.compile(
+        r"\b(caza de|caza du|caza|district|county|municipality|province of|province|region|prefecture|rayon|jaras|komune|kommune)\b",
+        re.IGNORECASE,
+    )
+
+    def norm_dist_en(s: str) -> str:
+        s = DIST_STOP_RE.sub(" ", (s or "").lower())
+        s = re.sub(r"[^a-z0-9]+", "", s)
+        return s
+
+    dist_code_remap = {}  # (cc, code1, old_code2) -> canonical_code2
+    for (cc, code1), dist_map in dists_by_gov.items():
+        if len(dist_map) < 2:
+            continue
+        codes_sorted = sorted(
+            dist_map.keys(),
+            key=lambda c2: (
+                0 if ARABIC_RE.search(dist_map[c2]["name"]) else 1,
+                dist_map[c2]["geonameId"] or 9_999_999_999,
+            ),
+        )
+        kept = []
+        for c2 in codes_sorted:
+            cand = dist_map[c2]
+            c_en = norm_dist_en(cand["nameEn"] or cand["name"])
+            c_ar = norm_text(cand["name"])
+            merged_into = None
+            for k_code in kept:
+                k = dist_map[k_code]
+                k_en = norm_dist_en(k["nameEn"] or k["name"])
+                k_ar = norm_text(k["name"])
+                if c_ar and k_ar and c_ar == k_ar:
+                    merged_into = k_code
+                    break
+                if c_en and k_en:
+                    if c_en == k_en:
+                        merged_into = k_code
+                        break
+                    sim = difflib.SequenceMatcher(None, c_en, k_en).ratio()
+                    if cand["lat"] is not None and k["lat"] is not None:
+                        dkm = haversine_km(cand["lat"], cand["lng"], k["lat"], k["lng"])
+                        if (sim >= 0.68 and dkm <= 25.0) or (sim >= 0.84):
+                            merged_into = k_code
+                            break
+                    elif sim >= 0.85:
+                        merged_into = k_code
+                        break
+            if merged_into:
+                dist_code_remap[(cc, code1, c2)] = merged_into
+            else:
+                kept.append(c2)
+        for c2 in list(dist_map.keys()):
+            if (cc, code1, c2) in dist_code_remap:
+                del dist_map[c2]
+
     # Helper to find nearest Admin1/Admin2 when codes are missing
     def find_nearest_gov(cc: str, lat: float, lng: float) -> str:
         best_code, best_d = "_direct", 1e9
@@ -456,9 +513,14 @@ def main():
                     ex_norms.discard("")
                     ex_is_ar = bool(ARABIC_RE.search(existing["n"]))
                     same_name = bool(cand_norms & ex_norms)
+                    substr_name = any(
+                        (len(cn) >= 4 and len(en) >= 4 and (cn in en or en in cn))
+                        for cn in cand_norms
+                        for en in ex_norms
+                    )
                     ar_latin_pair = (cc in ARAB_COUNTRIES) and (cand_is_ar != ex_is_ar) and (dist_km < 1.5)
-                    very_close = dist_km < 0.45
-                    if same_name or ar_latin_pair or very_close:
+                    very_close = dist_km < 0.8
+                    if same_name or substr_name or ar_latin_pair or very_close:
                         match_item = existing
                         break
                 if match_item:
@@ -494,6 +556,8 @@ def main():
         if a1 not in govs_by_cc.get(cc, {}):
             a1 = find_nearest_gov(cc, t["la"], t["ln"])
         dmap = dists_by_gov.get((cc, a1), {})
+        if (cc, a1, a2) in dist_code_remap:
+            a2 = dist_code_remap[(cc, a1, a2)]
         if dmap:
             if a2 not in dmap:
                 a2 = find_nearest_dist(cc, a1, t["la"], t["ln"])
