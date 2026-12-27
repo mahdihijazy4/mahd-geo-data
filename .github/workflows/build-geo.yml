@@ -1,0 +1,43 @@
+name: Build Global Geo Dataset
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'scripts/**'
+      - '.github/workflows/build-geo.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-geo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build global geo JSON files
+        run: python scripts/build_geo.py
+
+      - name: Commit and push generated geo data
+        run: |
+          git config user.name "MAHD Geo Bot"
+          git config user.email "geo-bot@baldate.com"
+          git add countries.json govs districts towns _headers README.md
+          if git diff --staged --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "chore(geo): build global hierarchy dataset [skip ci]"
+          git push
